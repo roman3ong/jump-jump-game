@@ -1,0 +1,615 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>针筒跳一跳（移动竖屏版）</title>
+  <style>
+    :root {
+      --bg1: #d8ecff;
+      --bg2: #a8d0f3;
+      --panel: rgba(255, 255, 255, 0.78);
+      --text: #1f3d53;
+      --accent: #33a7ff;
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; height: 100%; overflow: hidden; font-family: "PingFang SC", "Microsoft YaHei", sans-serif; }
+    body {
+      background: radial-gradient(circle at 20% 0%, #eaf6ff 0%, var(--bg1) 45%, var(--bg2) 100%);
+      user-select: none;
+      touch-action: none;
+    }
+    canvas { display: block; width: 100vw; height: 100vh; }
+    .hud {
+      position: fixed;
+      top: max(12px, env(safe-area-inset-top));
+      left: 10px;
+      right: 10px;
+      display: flex;
+      justify-content: space-between;
+      gap: 10px;
+      pointer-events: none;
+    }
+    .card {
+      background: var(--panel);
+      color: var(--text);
+      border: 1px solid rgba(255, 255, 255, 0.8);
+      border-radius: 14px;
+      padding: 10px 13px;
+      backdrop-filter: blur(6px);
+      box-shadow: 0 8px 20px rgba(20, 52, 82, 0.12);
+      font-weight: 700;
+      letter-spacing: 0.4px;
+      font-size: 15px;
+    }
+    .tip {
+      position: fixed;
+      bottom: calc(14px + env(safe-area-inset-bottom));
+      left: 50%;
+      transform: translateX(-50%);
+      color: #24506d;
+      font-size: 15px;
+      background: rgba(255, 255, 255, 0.65);
+      padding: 10px 15px;
+      border-radius: 999px;
+      border: 1px solid rgba(255,255,255,0.8);
+      pointer-events: none;
+      white-space: nowrap;
+    }
+    .sound-btn {
+      position: fixed;
+      top: max(12px, env(safe-area-inset-top));
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 3;
+      background: rgba(255, 255, 255, 0.78);
+      color: #1f4a65;
+      border: 1px solid rgba(255, 255, 255, 0.85);
+      border-radius: 999px;
+      padding: 9px 15px;
+      min-height: 40px;
+      font-weight: 700;
+      cursor: pointer;
+      backdrop-filter: blur(6px);
+      box-shadow: 0 8px 20px rgba(20, 52, 82, 0.12);
+    }
+    .portrait-lock {
+      position: fixed;
+      inset: 0;
+      z-index: 5;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      padding: 22px;
+      color: #204a65;
+      background: rgba(232, 245, 255, 0.95);
+      font-size: 18px;
+      font-weight: 700;
+      line-height: 1.5;
+    }
+    @media (orientation: landscape) {
+      .portrait-lock {
+        display: flex;
+      }
+    }
+  </style>
+</head>
+<body>
+  <canvas id="game"></canvas>
+  <div class="hud">
+    <div class="card" id="score">得分：0</div>
+    <div class="card" id="best">最高：0</div>
+  </div>
+  <button class="sound-btn" id="soundBtn">音效：开</button>
+  <div class="tip">按住屏幕蓄力，松开跳跃</div>
+  <div class="portrait-lock">请将手机旋转为竖屏体验</div>
+
+  <script>
+    const canvas = document.getElementById("game");
+    const ctx = canvas.getContext("2d");
+    const scoreEl = document.getElementById("score");
+    const bestEl = document.getElementById("best");
+    const soundBtn = document.getElementById("soundBtn");
+
+    const state = {
+      w: 0, h: 0,
+      centerX: 0, centerY: 0,
+      platformW: 140, platformH: 56, blockDepth: 30,
+      platforms: [],
+      player: { x: 0, y: 0, vy: 0, scaleY: 1, r: 16 },
+      fromIndex: 0,
+      toIndex: 1,
+      charging: false,
+      charge: 0,
+      jumping: false,
+      jumpT: 0,
+      jumpDur: 0.45,
+      startX: 0, startY: 0,
+      endX: 0, endY: 0,
+      score: 0,
+      best: Number(localStorage.getItem("jump_best") || 0),
+      combo: 0,
+      gameOver: false,
+      restartTimer: 0,
+      camX: 0, camY: 0,
+      popups: [],
+      particles: [],
+      soundOn: localStorage.getItem("jump_sound") !== "0"
+    };
+
+    bestEl.textContent = `最高：${state.best}`;
+    soundBtn.textContent = `音效：${state.soundOn ? "开" : "关"}`;
+
+    let audioCtx = null;
+    function ensureAudio() {
+      if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      if (audioCtx.state === "suspended") audioCtx.resume();
+    }
+    function beep(freq, dur = 0.08, type = "sine", gain = 0.05) {
+      if (!state.soundOn) return;
+      ensureAudio();
+      const osc = audioCtx.createOscillator();
+      const g = audioCtx.createGain();
+      osc.type = type;
+      osc.frequency.value = freq;
+      g.gain.value = gain;
+      osc.connect(g);
+      g.connect(audioCtx.destination);
+      osc.start();
+      g.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + dur);
+      osc.stop(audioCtx.currentTime + dur);
+    }
+
+    function resize() {
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      state.w = Math.floor(window.innerWidth);
+      state.h = Math.floor(window.innerHeight);
+      canvas.width = Math.floor(state.w * dpr);
+      canvas.height = Math.floor(state.h * dpr);
+      canvas.style.width = state.w + "px";
+      canvas.style.height = state.h + "px";
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      state.centerX = state.w * 0.5;
+      state.centerY = state.h * 0.62;
+      resetGame();
+    }
+
+    function rnd(min, max) { return min + Math.random() * (max - min); }
+    function choose(arr) { return arr[(Math.random() * arr.length) | 0]; }
+
+    const palette = [
+      ["#ffb84d", "#f39c31", "#d67b1d"],
+      ["#ffe94a", "#f5d82e", "#d1b317"],
+      ["#b5ea58", "#9cd643", "#7cac2d"],
+      ["#ff6458", "#e34c43", "#ba3a34"],
+      ["#9a9ea7", "#858b96", "#666c76"]
+    ];
+
+    function createPlatform(x, y) {
+      const c = choose(palette);
+      return { x, y, w: state.platformW, h: state.platformH, d: state.blockDepth, c };
+    }
+
+    function generateNextPlatform() {
+      const last = state.platforms[state.platforms.length - 1];
+      const dir = Math.random() < 0.5 ? 1 : -1;
+      const dist = rnd(104, 188);
+      const p = createPlatform(
+        last.x + dir * dist,
+        last.y - rnd(62, 122)
+      );
+      state.platforms.push(p);
+      if (state.platforms.length > 7) {
+        state.platforms.shift();
+        return true;
+      }
+      return false;
+    }
+
+    function resetGame() {
+      state.platformW = Math.max(92, Math.min(136, state.w * 0.29));
+      state.platformH = state.platformW * 0.42;
+      state.blockDepth = state.platformH * 0.58;
+      state.platforms = [createPlatform(0, 0)];
+      generateNextPlatform();
+      state.fromIndex = 0;
+      state.toIndex = 1;
+      const p = state.platforms[0];
+      state.player.x = p.x;
+      state.player.y = p.y;
+      state.player.vy = 0;
+      state.player.scaleY = 1;
+      state.player.r = state.platformW * 0.12;
+      state.charge = 0;
+      state.charging = false;
+      state.jumping = false;
+      state.score = 0;
+      state.combo = 0;
+      state.gameOver = false;
+      state.restartTimer = 0;
+      state.popups.length = 0;
+      state.particles.length = 0;
+      scoreEl.textContent = "得分：0";
+      updateCamera(true);
+    }
+
+    function isoX(x, y) { return state.centerX + (x - state.camX); }
+    function isoY(x, y) { return state.centerY + (y - state.camY) * 0.65; }
+
+    function updateCamera(force = false) {
+      const target = state.platforms[state.fromIndex];
+      const next = state.platforms[state.toIndex];
+      const tx = (target.x + next.x) * 0.5;
+      const ty = (target.y + next.y) * 0.5;
+      if (force) {
+        state.camX = tx;
+        state.camY = ty;
+      } else {
+        state.camX += (tx - state.camX) * 0.08;
+        state.camY += (ty - state.camY) * 0.08;
+      }
+    }
+
+    function drawBlock(p) {
+      const x = isoX(p.x, p.y);
+      const y = isoY(p.x, p.y);
+      const w = p.w;
+      const h = p.h;
+      const d = p.d;
+
+      ctx.fillStyle = "rgba(44, 73, 100, 0.22)";
+      ctx.beginPath();
+      ctx.moveTo(x - w * 0.45, y + d + 14);
+      ctx.lineTo(x + w * 0.55, y + d + 4);
+      ctx.lineTo(x + w * 0.2, y + d + h * 0.8);
+      ctx.lineTo(x - w * 0.8, y + d + h * 0.9);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.fillStyle = p.c[0];
+      ctx.beginPath();
+      ctx.moveTo(x, y);
+      ctx.lineTo(x + w * 0.5, y + h * 0.27);
+      ctx.lineTo(x, y + h * 0.55);
+      ctx.lineTo(x - w * 0.5, y + h * 0.27);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.fillStyle = p.c[1];
+      ctx.beginPath();
+      ctx.moveTo(x - w * 0.5, y + h * 0.27);
+      ctx.lineTo(x, y + h * 0.55);
+      ctx.lineTo(x, y + h * 0.55 + d);
+      ctx.lineTo(x - w * 0.5, y + h * 0.27 + d);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.fillStyle = p.c[2];
+      ctx.beginPath();
+      ctx.moveTo(x + w * 0.5, y + h * 0.27);
+      ctx.lineTo(x, y + h * 0.55);
+      ctx.lineTo(x, y + h * 0.55 + d);
+      ctx.lineTo(x + w * 0.5, y + h * 0.27 + d);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    function drawSyringe(x, y, angle = -0.35, squish = 1) {
+      const sx = isoX(x, y);
+      const sy = isoY(x, y) - 8;
+      const r = state.player.r;
+      ctx.save();
+      ctx.translate(sx, sy);
+      ctx.rotate(angle);
+      ctx.scale(1, squish);
+
+      ctx.fillStyle = "rgba(20,52,82,0.18)";
+      ctx.beginPath();
+      ctx.ellipse(0, r + 16, r * 1.4, r * 0.48, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = "#4ec8ff";
+      roundRect(-r * 0.55, -r * 1.1, r * 1.1, r * 1.75, r * 0.34, true);
+      ctx.fillStyle = "#d8f5ff";
+      roundRect(-r * 0.32, -r * 0.9, r * 0.64, r * 1.2, r * 0.22, true);
+
+      ctx.strokeStyle = "#9fb3bf";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(0, -r * 1.08);
+      ctx.lineTo(r * 0.35, -r * 1.65);
+      ctx.stroke();
+
+      ctx.fillStyle = "#fff";
+      ctx.beginPath();
+      ctx.arc(-r * 0.18, -r * 0.22, r * 0.22, 0, Math.PI * 2);
+      ctx.arc(r * 0.18, -r * 0.24, r * 0.22, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = "#162938";
+      ctx.beginPath();
+      ctx.arc(-r * 0.12, -r * 0.18, r * 0.1, 0, Math.PI * 2);
+      ctx.arc(r * 0.22, -r * 0.2, r * 0.1, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.strokeStyle = "#0f5f90";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(0, r * 0.15, r * 0.2, 0.15, 2.9);
+      ctx.stroke();
+
+      ctx.fillStyle = "#1f8de2";
+      roundRect(-r * 0.62, r * 0.48, r * 1.24, r * 0.26, r * 0.14, true);
+
+      ctx.restore();
+    }
+
+    function roundRect(x, y, w, h, r, fill = false) {
+      ctx.beginPath();
+      ctx.moveTo(x + r, y);
+      ctx.arcTo(x + w, y, x + w, y + h, r);
+      ctx.arcTo(x + w, y + h, x, y + h, r);
+      ctx.arcTo(x, y + h, x, y, r);
+      ctx.arcTo(x, y, x + w, y, r);
+      ctx.closePath();
+      if (fill) ctx.fill();
+    }
+
+    function startCharge() {
+      if (state.jumping || state.gameOver) return;
+      state.charging = true;
+    }
+
+    function releaseCharge() {
+      if (!state.charging || state.jumping || state.gameOver) return;
+      state.charging = false;
+      state.jumping = true;
+      state.jumpT = 0;
+      state.jumpDur = 0.45 + state.charge * 0.24;
+      state.startX = state.player.x;
+      state.startY = state.player.y;
+      const from = state.platforms[state.fromIndex];
+      const to = state.platforms[state.toIndex];
+      const dx = to.x - from.x;
+      const dy = to.y - from.y;
+      const distance = Math.hypot(dx, dy);
+      const jumpDist = Math.min(1.52, 0.7 + state.charge * 0.94) * distance;
+      const dirX = dx / distance;
+      const dirY = dy / distance;
+      state.endX = state.startX + dirX * jumpDist;
+      state.endY = state.startY + dirY * jumpDist;
+      state.charge = 0;
+      state.player.scaleY = 1;
+    }
+
+    function fail() {
+      beep(170, 0.25, "sawtooth", 0.04);
+      state.gameOver = true;
+      state.restartTimer = 1.2;
+      state.combo = 0;
+      if (state.score > state.best) {
+        state.best = state.score;
+        localStorage.setItem("jump_best", String(state.best));
+        bestEl.textContent = `最高：${state.best}`;
+      }
+    }
+
+    function checkLanding() {
+      const pTo = state.platforms[state.toIndex];
+      const pFrom = state.platforms[state.fromIndex];
+      const dTo = Math.hypot(state.player.x - pTo.x, state.player.y - pTo.y);
+      const dFrom = Math.hypot(state.player.x - pFrom.x, state.player.y - pFrom.y);
+      const hitR = state.platformW * 0.34;
+      const perfectR = state.platformW * 0.12;
+
+      if (dTo < hitR) {
+        const perfect = dTo < perfectR;
+        state.fromIndex = state.toIndex;
+        const shifted = generateNextPlatform();
+        if (shifted) state.fromIndex -= 1;
+        state.toIndex = state.platforms.length - 1;
+        if (perfect) {
+          state.combo += 1;
+          const bonus = state.combo >= 2 ? 1 : 0;
+          state.score += 2 + bonus;
+          spawnPopup(state.player.x, state.player.y - 20, bonus ? `完美 +${2 + bonus}` : "完美 +2", "#16a4ff");
+          spawnParticles(state.player.x, state.player.y, 12, "#67ccff");
+          beep(780, 0.07, "triangle", 0.05);
+          beep(980, 0.09, "triangle", 0.035);
+        } else {
+          state.combo = 0;
+          state.score += 1;
+          spawnPopup(state.player.x, state.player.y - 20, "+1", "#2f698d");
+          beep(520, 0.06, "sine", 0.04);
+        }
+        scoreEl.textContent = `得分：${state.score}`;
+      } else if (dFrom < hitR) {
+        state.combo = 0;
+        spawnPopup(state.player.x, state.player.y - 18, "原地落地", "#5b7a90");
+        beep(320, 0.05, "square", 0.025);
+      } else {
+        fail();
+      }
+    }
+
+    function spawnPopup(x, y, text, color) {
+      state.popups.push({ x, y, text, color, life: 0.8, vy: 26 });
+    }
+
+    function spawnParticles(x, y, count, color) {
+      for (let i = 0; i < count; i++) {
+        const a = Math.random() * Math.PI * 2;
+        const v = rnd(22, 78);
+        state.particles.push({
+          x, y,
+          vx: Math.cos(a) * v,
+          vy: Math.sin(a) * v - 15,
+          life: rnd(0.35, 0.75),
+          color
+        });
+      }
+    }
+
+    function update(dt) {
+      if (state.charging) {
+        state.charge = Math.min(1, state.charge + dt * 0.95);
+        state.player.scaleY = 1 - state.charge * 0.25;
+      } else {
+        state.player.scaleY += (1 - state.player.scaleY) * 0.2;
+      }
+
+      if (state.jumping) {
+        state.jumpT += dt / state.jumpDur;
+        const t = Math.min(1, state.jumpT);
+        const smooth = 1 - Math.pow(1 - t, 3);
+        const h = Math.sin(Math.PI * t) * state.platformW * 0.22;
+        state.player.x = state.startX + (state.endX - state.startX) * smooth;
+        state.player.y = state.startY + (state.endY - state.startY) * smooth - h;
+        if (t >= 1) {
+          state.jumping = false;
+          checkLanding();
+        }
+      }
+
+      if (state.gameOver) {
+        state.restartTimer -= dt;
+        if (state.restartTimer <= 0) resetGame();
+      }
+
+      for (let i = state.popups.length - 1; i >= 0; i--) {
+        const p = state.popups[i];
+        p.life -= dt;
+        p.y -= p.vy * dt;
+        if (p.life <= 0) state.popups.splice(i, 1);
+      }
+
+      for (let i = state.particles.length - 1; i >= 0; i--) {
+        const p = state.particles[i];
+        p.life -= dt;
+        p.x += p.vx * dt;
+        p.y += p.vy * dt;
+        p.vy += 80 * dt;
+        if (p.life <= 0) state.particles.splice(i, 1);
+      }
+
+      updateCamera();
+    }
+
+    function drawGameOver() {
+      if (!state.gameOver) return;
+      ctx.save();
+      ctx.fillStyle = "rgba(14,35,55,0.18)";
+      ctx.fillRect(0, 0, state.w, state.h);
+      ctx.fillStyle = "rgba(255,255,255,0.92)";
+      const w = Math.min(290, state.w - 36);
+      const h = 120;
+      const x = (state.w - w) / 2;
+      const y = (state.h - h) / 2;
+      roundRectCanvas(x, y, w, h, 16);
+      ctx.fill();
+      ctx.fillStyle = "#204761";
+      ctx.font = "700 26px PingFang SC, Microsoft YaHei, sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText("跳空了", state.w / 2, y + 44);
+      ctx.font = "600 16px PingFang SC, Microsoft YaHei, sans-serif";
+      ctx.fillText(`本次得分：${state.score}`, state.w / 2, y + 72);
+      ctx.fillText("1秒后自动重开", state.w / 2, y + 98);
+      ctx.restore();
+    }
+
+    function draw() {
+      ctx.clearRect(0, 0, state.w, state.h);
+      for (const p of state.platforms) drawBlock(p);
+
+      const ang = state.jumping
+        ? -0.35 + Math.sin(state.jumpT * Math.PI * 2) * 0.25
+        : -0.35 + state.charge * 0.22;
+      drawSyringe(state.player.x, state.player.y, ang, state.player.scaleY);
+      drawEffects();
+      drawGameOver();
+    }
+
+    function drawEffects() {
+      for (const p of state.particles) {
+        const alpha = Math.max(0, Math.min(1, p.life / 0.75));
+        ctx.fillStyle = hexToRgba(p.color, alpha);
+        const sx = isoX(p.x, p.y);
+        const sy = isoY(p.x, p.y);
+        ctx.beginPath();
+        ctx.arc(sx, sy, 2.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      ctx.textAlign = "center";
+      for (const p of state.popups) {
+        const alpha = Math.max(0, Math.min(1, p.life / 0.8));
+        const sx = isoX(p.x, p.y);
+        const sy = isoY(p.x, p.y);
+        ctx.fillStyle = `rgba(22, 58, 86, ${alpha * 0.35})`;
+        ctx.font = "700 20px PingFang SC, Microsoft YaHei, sans-serif";
+        ctx.fillText(p.text, sx + 1, sy + 1);
+        const color = p.color.startsWith("#")
+          ? p.color
+          : "#1f6ca3";
+        ctx.fillStyle = hexToRgba(color, alpha);
+        ctx.fillText(p.text, sx, sy);
+      }
+    }
+
+    function hexToRgba(hex, alpha) {
+      const c = hex.replace("#", "");
+      const n = parseInt(c.length === 3 ? c.split("").map(v => v + v).join("") : c, 16);
+      const r = (n >> 16) & 255;
+      const g = (n >> 8) & 255;
+      const b = n & 255;
+      return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+    }
+
+    function roundRectCanvas(x, y, w, h, r) {
+      ctx.beginPath();
+      ctx.moveTo(x + r, y);
+      ctx.arcTo(x + w, y, x + w, y + h, r);
+      ctx.arcTo(x + w, y + h, x, y + h, r);
+      ctx.arcTo(x, y + h, x, y, r);
+      ctx.arcTo(x, y, x + w, y, r);
+      ctx.closePath();
+    }
+
+    let last = performance.now();
+    function loop(now) {
+      const dt = Math.min(0.033, (now - last) / 1000);
+      last = now;
+      update(dt);
+      draw();
+      requestAnimationFrame(loop);
+    }
+
+    const onDown = (e) => {
+      if (e.target && e.target.closest && e.target.closest("#soundBtn")) return;
+      e.preventDefault();
+      ensureAudio();
+      startCharge();
+    };
+    const onUp = (e) => {
+      if (e.target && e.target.closest && e.target.closest("#soundBtn")) return;
+      e.preventDefault();
+      releaseCharge();
+    };
+    window.addEventListener("pointerdown", onDown, { passive: false });
+    window.addEventListener("pointerup", onUp, { passive: false });
+    window.addEventListener("pointercancel", onUp, { passive: false });
+    window.addEventListener("resize", resize);
+    soundBtn.addEventListener("click", () => {
+      state.soundOn = !state.soundOn;
+      localStorage.setItem("jump_sound", state.soundOn ? "1" : "0");
+      soundBtn.textContent = `音效：${state.soundOn ? "开" : "关"}`;
+      if (state.soundOn) {
+        beep(620, 0.06, "triangle", 0.035);
+      }
+    });
+
+    resize();
+    requestAnimationFrame(loop);
+  </script>
+</body>
+</html>
